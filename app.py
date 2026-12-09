@@ -55,6 +55,17 @@ PARTIAL_KIT_RE = re.compile(
     re.IGNORECASE
 )
 YEAR_RE = re.compile(r'\b(20\d{2})\b')
+ANY_YEAR_TYPO_RE = re.compile(r'\b(10\d{2}|20\d{2})\b')
+
+COLD_CHAIN_MODULE_RE = re.compile(
+    r'(cold\s*chain|\bvaccines?\b|\btetanus\s*ig\b|muscle\s*relaxant|\binsulin\b(?!.*syringe))',
+    re.IGNORECASE
+)
+PHARMA_MODULE_RE = re.compile(
+    r'\b(medicines?|drugs?|injectables?|oral|pep|malaria|mental\s+health|controlled|antidote)\b',
+    re.IGNORECASE
+)
+
 CRITICAL_MARKERS = {
     "sam", "malaria", "oral", "injectable", "injectables", "controlled",
     "basic", "supplementary", "cold", "insulin", "syringes", "syringe",
@@ -66,6 +77,7 @@ CRITICAL_MARKERS = {
     "collars", "splints", "intubation", "amputation", "craniotomy",
     "laparotomy", "debridement", "thoracotomy", "vascular", "gynaecology",
     "embryotomy", "ophthalmic", "orthoplastic", "traction", "airway",
+    "central", "periphery", "community",
 }
 MODULE_TOKEN_RE = re.compile(r'\b(1[abc]\d*|2[abc]\d*|[12]\.\d|set\s*\d+[abc]?\d*)\b', re.IGNORECASE)
 
@@ -77,9 +89,29 @@ def norm_cell(val) -> str:
     return str(val).strip()
 
 
+def collapse_spaces(val: str) -> str:
+    return re.sub(r"\s+", " ", norm_cell(val).replace("\xa0", " ")).strip()
+
+
+def clean_standard_naming(name: str) -> str:
+    """Removes formatting artifacts: underscores between words, double spaces, space before commas."""
+    s = norm_cell(name).replace("\xa0", " ")
+    if not s:
+        return ""
+    s = re.sub(r"(?<=[A-Za-z])_(?=[A-Za-z])", " ", s)
+    s = re.sub(r"\s+,", ",", s)
+    s = re.sub(r",\s*", ", ", s)
+    s = re.sub(r"\s{2,}", " ", s)
+    return s.strip()
+
+
+def meaningful_equal(old_val, new_val) -> bool:
+    """Returns True if values are identical or differ only by extra whitespace."""
+    return collapse_spaces(old_val) == collapse_spaces(new_val)
+
+
 def normalize_text(s: str) -> str:
     s = str(s).lower().replace("\xa0", " ")
-    # Normalize common Cyrillic lookalikes accidentally typed in Latin kit names
     cyr_map = str.maketrans("авекмнорстхАВЕКМНОРСТХ", "abekmhopctxABEKMHOPCTX")
     s = s.translate(cyr_map)
     s = re.sub(r"[^a-z0-9\s]", " ", s)
@@ -95,12 +127,111 @@ def extract_years(s: str) -> set:
 
 
 def extract_markers(norm_s: str) -> set:
-    tokens = set(norm_s.split())
-    return tokens & CRITICAL_MARKERS
+    return set(norm_s.split()) & CRITICAL_MARKERS
 
 
 def extract_module_tokens(norm_s: str) -> set:
     return {re.sub(r"\s+", "", m.lower()) for m in MODULE_TOKEN_RE.findall(norm_s)}
+
+
+def build_subcat_lookup(valid_subcats: list) -> dict:
+    """Builds case-insensitive and prefix-tolerant lookup map to exact Subcat list values."""
+    lookup = {}
+    for s in valid_subcats:
+        key = re.sub(r"\s+", " ", s.strip().lower())
+        lookup[key] = s
+        if key.startswith("kits:"):
+            lookup.setdefault("kit:" + key[5:], s)
+        elif key.startswith("kit:"):
+            lookup.setdefault("kits:" + key[4:], s)
+    return lookup
+
+
+def resolve_valid_subcat(candidate: str, subcat_lookup: dict) -> str:
+    """Maps any case/spacing variant of a subcategory to its exact canonical string from Subcat list."""
+    c = norm_cell(candidate)
+    if not c:
+        return ""
+    if not subcat_lookup:
+        return c
+    key = re.sub(r"\s+", " ", c.lower())
+    if key in subcat_lookup:
+        return subcat_lookup[key]
+    key_no_space = key.replace(" :", ":").replace(": ", ":")
+    for k, orig in subcat_lookup.items():
+        if k.replace(": ", ":") == key_no_space:
+            return orig
+    return ""
+
+
+def sanitize_cold_chain(candidate_cc: str, text_context: str) -> str:
+    """
+    Sanitary guard for Cold chain:
+    - Cold chain / vaccine / tetanus IG / muscle relaxants / insulin (without syringe) -> '2° to 8°C'.
+    - Pharma modules (medicines, drugs, injectable, oral, PEP, malaria, mental health, controlled, antidote)
+      must NEVER be assigned 'General Cargo' -> enforced as 'Ambient'.
+    """
+    cc = norm_cell(candidate_cc)
+    ctx = norm_cell(text_context)
+    if COLD_CHAIN_MODULE_RE.search(ctx):
+        if cc in ("", "Not found", "General Cargo", "Ambient"):
+            return "2° to 8°C"
+        return cc
+    if PHARMA_MODULE_RE.search(ctx):
+        if cc == "General Cargo":
+            return "Ambient"
+    return cc
+
+
+def row_needs_ai_cleanup(row: pd.Series, outsource_col: str, subcat_lookup: dict) -> list:
+    """Identifies whether a Kits row has genuine issues requiring AI/Search verification."""
+    out = norm_cell(row.get(outsource_col))
+    std = norm_cell(row.get("Standard naming"))
+    sub = norm_cell(row.get("Subcategory (i/a)"))
+    cc = norm_cell(row.get("Cold chain"))
+    code = norm_cell(row.get("Code"))
+
+    reasons = []
+    if cc.lower() not in VALID_COLD_CHAIN_LOWER:
+        reasons.append("Cold chain відсутній/Not found")
+    if not code:
+        reasons.append("Code порожній")
+    if not std:
+        reasons.append("Standard naming порожній")
+    if subcat_lookup and not resolve_valid_subcat(sub, subcat_lookup):
+        reasons.append("Subcategory поза довідником")
+
+    # Year typo (e.g. 1017) or year conflict between outsource & Standard naming
+    y_out = set(ANY_YEAR_TYPO_RE.findall(out))
+    y_std = set(ANY_YEAR_TYPO_RE.findall(std))
+    if any(y.startswith("10") for y in y_std):
+        reasons.append("Опечатка року")
+    elif y_out and y_std and not (y_out & y_std):
+        reasons.append("Конфлікт року в назві")
+
+    # TESK year mismatch in Subcategory (e.g. TESK 2017 with Kit: tesk 2019 1C)
+    out_low = out.lower()
+    sub_low = sub.lower()
+    if "tesk" in out_low and "tesk" in sub_low:
+        out_yr = extract_years(out_low)
+        sub_yr = extract_years(sub_low)
+        if out_yr and sub_yr and not (out_yr & sub_yr):
+            reasons.append("Конфлікт року в Subcategory")
+
+    # Obvious typos or major semantic mismatch between outsource & Standard naming (e.g. PEP vs EQUIPMENT)
+    if any(t in std.lower() for t in ("wihout", "blsiters", "whithout", "witout")):
+        reasons.append("Опечатка тексту")
+
+    out_m = extract_markers(normalize_text(out))
+    std_m = extract_markers(normalize_text(std))
+    if ("pep" in out_m and "equipment" in std_m) or ("central" in out_m and "periphery" in std_m) or ("periphery" in out_m and "central" in std_m):
+        reasons.append("Невідповідність модуля")
+
+    # Severe Cold chain contradiction (e.g. cold chain item marked General Cargo)
+    if cc == "General Cargo" and COLD_CHAIN_MODULE_RE.search(out):
+        reasons.append("Помилковий Cold chain")
+
+    return reasons
 
 
 def extract_json_object(text: str) -> dict:
@@ -175,13 +306,13 @@ def parse_module_kit_ukr(file_obj) -> list:
     return records
 
 
-def infer_deterministic_subcat(ref_eng: str, current_subcat: str, valid_subcats: list) -> str:
+def infer_deterministic_subcat(ref_eng: str, current_subcat: str, subcat_lookup: dict) -> str:
     """Returns a deterministic Subcategory (i/a) from valid_subcats if unambiguously implied by Module_KitUKR."""
     low = ref_eng.lower()
-    valid_set = set(valid_subcats)
 
     def pick(candidate: str) -> str:
-        return candidate if candidate in valid_set else current_subcat
+        resolved = resolve_valid_subcat(candidate, subcat_lookup)
+        return resolved if resolved else current_subcat
 
     if "iehk" in low:
         return pick("kit: IEHK")
@@ -194,10 +325,10 @@ def infer_deterministic_subcat(ref_eng: str, current_subcat: str, valid_subcats:
     if "cttk" in low or "ctt kit" in low or "collection testing and transfusion" in low:
         return pick("kit: CTTK")
     if "major trauma" in low:
-        if "backpack" in low and "kit: trauma backpack" in valid_set:
-            return "kit: trauma backpack"
-        if current_subcat in ("kit: trauma", "kit: trauma backpack"):
-            return current_subcat
+        if "backpack" in low:
+            return pick("kit: trauma backpack")
+        if norm_cell(current_subcat).lower() in ("kit: trauma", "kit: trauma backpack"):
+            return resolve_valid_subcat(current_subcat, subcat_lookup) or current_subcat
         return pick("kit: trauma")
     if "tesk 2019" in low:
         if "module 1a" in low or "mod 1a" in low:
@@ -215,16 +346,11 @@ def infer_deterministic_subcat(ref_eng: str, current_subcat: str, valid_subcats:
         return pick("kit: TESK")
     if "tesk 2022" in low:
         return pick("kit: TESK")
-    return current_subcat
+    return resolve_valid_subcat(current_subcat, subcat_lookup) or current_subcat
 
 
 def match_in_module_kit_ukr(outsource: str, code: str, is_partial: bool, ref_records: list, ref_by_code: dict, ref_by_norm: dict):
-    """
-    High-precision deterministic match in Module_KitUKR:
-    1) Exact or normalized WHO Code match (checks year compatibility).
-    2) Embedded known code in outsource naming.
-    3) Guarded text match ONLY for non-partial kits with strict year, marker, and module-token guards (>= 0.94).
-    """
+    """High-precision deterministic match in Module_KitUKR with strict year, marker, and module-token guards."""
     out_years = extract_years(outsource)
     norm_out = normalize_text(outsource)
 
@@ -251,7 +377,7 @@ def match_in_module_kit_ukr(outsource: str, code: str, is_partial: bool, ref_rec
                 if not (out_years and cand["years"] and not (out_years & cand["years"])):
                     return cand, "код у назві"
 
-    # 3. High-confidence guarded text match (fast pre-filter + strict year & marker guards)
+    # 3. High-confidence guarded text match (>= 0.94)
     if not is_partial and ref_records:
         out_markers = extract_markers(norm_out)
         out_mods = extract_module_tokens(norm_out)
@@ -280,44 +406,51 @@ def match_in_module_kit_ukr(outsource: str, code: str, is_partial: bool, ref_rec
     return None, None
 
 
-def build_internal_consensus(kits_df: pd.DataFrame) -> dict:
-    """Builds unanimous Cold chain mapping by exact Code from already verified rows in Master Dictionary."""
+def build_internal_consensus(kits_df: pd.DataFrame, outsource_col: str) -> dict:
+    """Builds unanimous, sanitized Cold chain mapping by exact Code from verified rows in Master Dictionary."""
     code_to_cc = {}
     for _, r in kits_df.iterrows():
         c = norm_cell(r.get("Code"))
         cc = norm_cell(r.get("Cold chain"))
         if c and cc.lower() in VALID_COLD_CHAIN_LOWER:
-            code_to_cc.setdefault(c, set()).add(cc)
+            ctx = f"{norm_cell(r.get(outsource_col))} {norm_cell(r.get('Standard naming'))}"
+            safe_cc = sanitize_cold_chain(cc, ctx)
+            code_to_cc.setdefault(c, set()).add(safe_cc)
     return {c: next(iter(vals)) for c, vals in code_to_cc.items() if len(vals) == 1}
 
 
 def extract_grounding_sources(response) -> str:
-    """Extracts grounding source titles/URLs if Google Search Grounding was invoked."""
+    """Extracts grounding source titles/URLs or search queries if Google Search Grounding was invoked."""
     urls = []
     try:
         candidates = getattr(response, "candidates", None) or []
         if candidates:
             gm = getattr(candidates[0], "grounding_metadata", None)
-            chunks = getattr(gm, "grounding_chunks", None) or []
-            for ch in chunks:
-                web = getattr(ch, "web", None)
-                if web:
-                    title = getattr(web, "title", "") or ""
-                    uri = getattr(web, "uri", "") or ""
-                    if title or uri:
-                        urls.append(f"{title} ({uri})" if title and uri else (title or uri))
+            if gm:
+                chunks = getattr(gm, "grounding_chunks", None) or []
+                for ch in chunks:
+                    web = getattr(ch, "web", None)
+                    if web:
+                        title = getattr(web, "title", "") or ""
+                        uri = getattr(web, "uri", "") or ""
+                        if title or uri:
+                            urls.append(f"{title} ({uri})" if title and uri else (title or uri))
+                if not urls:
+                    queries = getattr(gm, "web_search_queries", None) or []
+                    if queries:
+                        urls.append("Search: " + ", ".join(str(q) for q in queries[:2]))
     except Exception:
         pass
     return "; ".join(urls[:3])
 
 
 def build_diff_summary(orig_row: pd.Series, curr_row: pd.Series) -> str:
-    """Formats concise 'Col: Old -> New' summary for all changed target fields."""
+    """Formats concise 'Col: Old -> New' summary for meaningfully changed target fields."""
     parts = []
     for col in TARGET_KITS_COLS:
         old_v = norm_cell(orig_row.get(col))
         new_v = norm_cell(curr_row.get(col))
-        if old_v != new_v:
+        if not meaningful_equal(old_v, new_v):
             old_disp = old_v if old_v else "∅"
             new_disp = new_v if new_v else "∅"
             if len(old_disp) > 45:
@@ -329,13 +462,13 @@ def build_diff_summary(orig_row: pd.Series, curr_row: pd.Series) -> str:
 
 
 def compute_changed_cells(orig_df: pd.DataFrame, curr_df: pd.DataFrame, kits_indices) -> set:
-    """Computes exact set of (row_index, col_name) cells changed in Kits rows (including Change Log if row changed)."""
+    """Computes exact set of (row_index, col_name) meaningfully changed cells in Kits rows (+ Change Log)."""
     changed = set()
     for idx in kits_indices:
         row_changed = False
         for col in TARGET_KITS_COLS:
             if col in orig_df.columns and col in curr_df.columns:
-                if norm_cell(orig_df.at[idx, col]) != norm_cell(curr_df.at[idx, col]):
+                if not meaningful_equal(orig_df.at[idx, col], curr_df.at[idx, col]):
                     changed.add((idx, col))
                     row_changed = True
         if row_changed and CHANGE_LOG_COL in curr_df.columns and norm_cell(curr_df.at[idx, CHANGE_LOG_COL]):
@@ -344,7 +477,7 @@ def compute_changed_cells(orig_df: pd.DataFrame, curr_df: pd.DataFrame, kits_ind
 
 
 def export_kits_excel(all_sheets: dict, target_sheet_name: str, updated_df: pd.DataFrame, changed_cells: set) -> bytes:
-    """Exports all workbook sheets, highlighting ONLY changed cells (+ Change Log) in green."""
+    """Exports all workbook sheets, highlighting ONLY meaningfully changed cells (+ Change Log) in green."""
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
         workbook = writer.book
@@ -387,6 +520,11 @@ with st.sidebar:
             "🔎 Увімкнути Google Search Grounding",
             value=True,
             help="Пошук старих кітів у каталогах WHO, MSF UniCat, ICRC/IFRC (5000 запитів/міс. безкоштовно на Gemini 3.x)."
+        )
+        only_problematic_ai = st.checkbox(
+            "💰 Обробляти ШІ лише проблемні рядки",
+            value=True,
+            help="Економить ~30–40% API: пропускає рядки, які вже мають валідні Code, Cold chain, Subcategory і не містять опечаток чи конфлікту років."
         )
         max_api_calls = st.number_input(
             "🛡️ Ліміт API-запитів за один запуск",
@@ -431,6 +569,12 @@ if app_mode == "📦 Категорія Kits (Master Dictionary)":
                     if CHANGE_LOG_COL not in df_md.columns:
                         df_md[CHANGE_LOG_COL] = ""
 
+                    # Safe detection of outsource naming column (protects against accidental A1 header edit)
+                    outsource_col = next(
+                        (c for c in df_md.columns if "outsource" in str(c).lower() or "partner naming" in str(c).lower()),
+                        df_md.columns[0]
+                    )
+
                     valid_kit_subcats = []
                     if "Subcat list" in all_sheets:
                         df_sub = all_sheets["Subcat list"]
@@ -453,10 +597,12 @@ if app_mode == "📦 Категорія Kits (Master Dictionary)":
                     st.session_state.kits_file_sig = file_sig
                     st.session_state.kits_all_sheets = all_sheets
                     st.session_state.kits_target_sheet = target_sheet
+                    st.session_state.kits_outsource_col = outsource_col
                     st.session_state.kits_orig_df = df_md.copy(deep=True)
                     st.session_state.kits_df = df_md.copy(deep=True)
                     st.session_state.kits_indices = kits_indices
                     st.session_state.kits_valid_subcats = valid_kit_subcats
+                    st.session_state.kits_subcat_lookup = build_subcat_lookup(valid_kit_subcats)
                     st.session_state.kits_ref_records = ref_records
                     st.session_state.kits_ref_by_code = ref_by_code
                     st.session_state.kits_ref_by_norm = ref_by_norm
@@ -467,11 +613,16 @@ if app_mode == "📦 Категорія Kits (Master Dictionary)":
 
             df_md = st.session_state.kits_df
             orig_df = st.session_state.kits_orig_df
+            outsource_col = st.session_state.kits_outsource_col
             kits_indices = st.session_state.kits_indices
             valid_subcats = st.session_state.kits_valid_subcats
+            subcat_lookup = st.session_state.kits_subcat_lookup
             ref_records = st.session_state.kits_ref_records
             ref_by_code = st.session_state.kits_ref_by_code
             ref_by_norm = st.session_state.kits_ref_by_norm
+
+            if outsource_col != "outsource naming":
+                st.warning(f"⚠️ Увага: заголовок колонки A у файлі визначено як `{repr(outsource_col)}` замість `outsource naming`. Робота продовжена з колонкою A.")
 
             changed_cells = compute_changed_cells(orig_df, df_md, kits_indices)
             changed_data_cells = {(r, c) for (r, c) in changed_cells if c != CHANGE_LOG_COL}
@@ -513,7 +664,7 @@ if app_mode == "📦 Категорія Kits (Master Dictionary)":
                     status_placeholder = st.empty()
 
                     kits_view = df_md.loc[kits_indices]
-                    unanimous_cc = build_internal_consensus(kits_view)
+                    unanimous_cc = build_internal_consensus(kits_view, outsource_col)
 
                     df_kb = kits_view[
                         kits_view["Code"].notna()
@@ -523,6 +674,7 @@ if app_mode == "📦 Категорія Kits (Master Dictionary)":
                     api_calls_made = 0
                     local_resolved_now = 0
                     local_partial_now = 0
+                    skipped_clean_now = 0
                     cache_hits_now = 0
                     consecutive_errors = 0
                     stop_processing = False
@@ -534,7 +686,7 @@ if app_mode == "📦 Категорія Kits (Master Dictionary)":
                             break
 
                         row = df_md.loc[idx]
-                        outsource = norm_cell(row.get("outsource naming"))
+                        outsource = norm_cell(row.get(outsource_col))
                         curr_std = norm_cell(row.get("Standard naming"))
                         curr_sub = norm_cell(row.get("Subcategory (i/a)"))
                         curr_cc = norm_cell(row.get("Cold chain"))
@@ -557,35 +709,39 @@ if app_mode == "📦 Категорія Kits (Master Dictionary)":
                             working_code = matched_ref["code"]
                             if not is_partial:
                                 working_std = matched_ref["eng"]
-                            working_sub = infer_deterministic_subcat(matched_ref["eng"], curr_sub, valid_subcats)
+                            working_sub = infer_deterministic_subcat(matched_ref["eng"], curr_sub, subcat_lookup)
                             reason_parts.append(f"Module_KitUKR ({match_type}, аркуш '{matched_ref['sheet']}')")
 
-                            # --- LEVEL 2: Internal consensus + explicit cold chain rule ---
+                            # --- LEVEL 2: Sanitized internal consensus + explicit WHO cold chain/pharma rules ---
                             if cc_needs_fill:
-                                if working_code in unanimous_cc:
-                                    working_cc = unanimous_cc[working_code]
-                                    reason_parts.append(f"Cold chain: консенсус бази ({working_cc})")
-                                elif "cold chain" in matched_ref["eng"].lower() or (
-                                    "insulin" in matched_ref["eng"].lower() and "syringe" not in matched_ref["eng"].lower()
-                                ):
+                                ref_ctx_text = f"{outsource} {matched_ref['eng']}"
+                                if COLD_CHAIN_MODULE_RE.search(ref_ctx_text):
                                     working_cc = "2° to 8°C"
                                     reason_parts.append("Cold chain: правило WHO (2° to 8°C)")
+                                elif working_code in unanimous_cc:
+                                    cand_cc = sanitize_cold_chain(unanimous_cc[working_code], ref_ctx_text)
+                                    working_cc = cand_cc
+                                    if cand_cc != unanimous_cc[working_code]:
+                                        reason_parts.append(f"Cold chain: фарм-фільтр ({working_cc})")
+                                    else:
+                                        reason_parts.append(f"Cold chain: консенсус бази ({working_cc})")
+                                elif PHARMA_MODULE_RE.search(ref_ctx_text):
+                                    working_cc = "Ambient"
+                                    reason_parts.append("Cold chain: фарм-модуль (Ambient)")
 
                         cc_resolved = (working_cc != "" and working_cc.lower() in VALID_COLD_CHAIN_LOWER)
-                        sub_resolved = (working_sub in valid_subcats) if valid_subcats else bool(working_sub)
+                        sub_resolved = bool(resolve_valid_subcat(working_sub, subcat_lookup)) if subcat_lookup else bool(working_sub)
 
                         if matched_ref and not is_partial and cc_resolved and sub_resolved:
-                            df_md.at[idx, "Standard naming"] = working_std
+                            if not meaningful_equal(curr_std, working_std):
+                                df_md.at[idx, "Standard naming"] = working_std
                             df_md.at[idx, "Code"] = working_code
                             df_md.at[idx, "Subcategory (i/a)"] = working_sub
                             if cc_needs_fill and working_cc:
                                 df_md.at[idx, "Cold chain"] = working_cc
 
                             diff_txt = build_diff_summary(orig_df.loc[idx], df_md.loc[idx])
-                            if diff_txt:
-                                df_md.at[idx, CHANGE_LOG_COL] = f"[Локально | {'; '.join(reason_parts)}] {diff_txt}"
-                            else:
-                                df_md.at[idx, CHANGE_LOG_COL] = ""
+                            df_md.at[idx, CHANGE_LOG_COL] = f"[Локально | {'; '.join(reason_parts)}] {diff_txt}" if diff_txt else ""
                             st.session_state.kits_processed[idx] = True
                             local_resolved_now += 1
                             if step % 25 == 0 or step == total_batch - 1:
@@ -595,7 +751,7 @@ if app_mode == "📦 Категорія Kits (Master Dictionary)":
                         if run_local_only:
                             if matched_ref:
                                 df_md.at[idx, "Code"] = working_code
-                                if not is_partial:
+                                if not is_partial and not meaningful_equal(curr_std, working_std):
                                     df_md.at[idx, "Standard naming"] = working_std
                                 if working_sub != curr_sub:
                                     df_md.at[idx, "Subcategory (i/a)"] = working_sub
@@ -609,21 +765,42 @@ if app_mode == "📦 Категорія Kits (Master Dictionary)":
                                 my_bar.progress((step + 1) / total_batch, text=f"Локальний прохід: {step + 1}/{total_batch}")
                             continue
 
+                        # --- LEVEL 2.2: Skip already clean non-Module_KitUKR rows if budget saver enabled ---
+                        if only_problematic_ai and not matched_ref:
+                            issues = row_needs_ai_cleanup(row, outsource_col, subcat_lookup)
+                            if not issues:
+                                st.session_state.kits_processed[idx] = True
+                                skipped_clean_now += 1
+                                if step % 25 == 0 or step == total_batch - 1:
+                                    my_bar.progress((step + 1) / total_batch, text=f"Пропущено чистих: {skipped_clean_now} | API: {api_calls_made}")
+                                continue
+
                         # --- LEVEL 2.5: Session Deduplication Cache ---
-                        cache_key = (normalize_text(outsource), working_code, cc_needs_fill)
+                        cache_key = (normalize_text(outsource), working_code, cc_needs_fill, bool(matched_ref))
                         if cache_key in st.session_state.kits_ai_cache:
                             cached = st.session_state.kits_ai_cache[cache_key]
-                            if cached.get("standard_naming"):
-                                df_md.at[idx, "Standard naming"] = cached["standard_naming"]
-                            if cached.get("subcategory") and (not valid_subcats or cached["subcategory"] in valid_subcats):
-                                df_md.at[idx, "Subcategory (i/a)"] = cached["subcategory"]
+                            # Respect Module_KitUKR lock
+                            if matched_ref:
+                                df_md.at[idx, "Code"] = matched_ref["code"]
+                                if not is_partial and not meaningful_equal(curr_std, matched_ref["eng"]):
+                                    df_md.at[idx, "Standard naming"] = matched_ref["eng"]
+                                elif is_partial and cached.get("standard_naming") and not meaningful_equal(curr_std, cached["standard_naming"]):
+                                    df_md.at[idx, "Standard naming"] = cached["standard_naming"]
+                            else:
+                                if cached.get("standard_naming") and not meaningful_equal(curr_std, cached["standard_naming"]):
+                                    df_md.at[idx, "Standard naming"] = cached["standard_naming"]
+                                if cached.get("code"):
+                                    df_md.at[idx, "Code"] = cached["code"]
+
+                            if cached.get("subcategory"):
+                                resolved_c_sub = resolve_valid_subcat(cached["subcategory"], subcat_lookup)
+                                if resolved_c_sub:
+                                    df_md.at[idx, "Subcategory (i/a)"] = resolved_c_sub
                             if cc_needs_fill and cached.get("cold_chain") in VALID_COLD_CHAIN:
                                 df_md.at[idx, "Cold chain"] = cached["cold_chain"]
-                            if cached.get("code"):
-                                df_md.at[idx, "Code"] = cached["code"]
+
                             diff_txt = build_diff_summary(orig_df.loc[idx], df_md.loc[idx])
-                            if diff_txt:
-                                df_md.at[idx, CHANGE_LOG_COL] = f"[ШІ-кеш | {cached.get('source', '')}] {cached.get('reason', '')} | {diff_txt}"
+                            df_md.at[idx, CHANGE_LOG_COL] = f"[ШІ-кеш | {cached.get('source', '')}] {cached.get('reason', '')} ({diff_txt})" if diff_txt else ""
                             st.session_state.kits_processed[idx] = True
                             cache_hits_now += 1
                             if step % 10 == 0 or step == total_batch - 1:
@@ -639,54 +816,85 @@ if app_mode == "📦 Категорія Kits (Master Dictionary)":
                         status_placeholder.info(f"🔎 [{api_calls_made + 1}/{int(max_api_calls)}] Аналіз ШІ: {outsource[:70]}...")
 
                         norm_out = normalize_text(outsource)
+                        out_years = extract_years(outsource)
+
+                        # Filter Module_KitUKR candidates by compatible year
+                        compat_ref = [
+                            r for r in ref_records
+                            if not (out_years and r["years"] and not (out_years & r["years"]))
+                        ]
                         scored_ref = sorted(
-                            ref_records,
+                            compat_ref,
                             key=lambda x: difflib.SequenceMatcher(None, norm_out, x["norm_eng"]).ratio(),
                             reverse=True
                         )[:3]
-                        ref_ctx = "REFERENCE MODULE_KITUKR CANDIDATES (Use ONLY if same kit family AND same version/year):\n"
-                        for r in scored_ref:
-                            ref_ctx += f"- Code: '{r['code']}' | Standard naming: '{r['eng']}' (Sheet: {r['sheet']})\n"
-                        if matched_ref:
-                            ref_ctx += f"PRE-MATCHED MODULE_KITUKR ENTRY: Code='{matched_ref['code']}', Standard naming='{matched_ref['eng']}'\n"
 
+                        if matched_ref:
+                            ref_ctx = (
+                                f"LOCKED MODULE_KITUKR REFERENCE (DO NOT CHANGE Code or base Standard naming):\n"
+                                f"- Locked Code: '{matched_ref['code']}'\n"
+                                f"- Locked Base Standard naming: '{matched_ref['eng']}' (Sheet: {matched_ref['sheet']})\n"
+                            )
+                        elif scored_ref:
+                            ref_ctx = "SAME-YEAR MODULE_KITUKR CANDIDATES (Use ONLY if exact same kit & module):\n"
+                            for r in scored_ref:
+                                ref_ctx += f"- Code: '{r['code']}' | Standard naming: '{r['eng']}' (Sheet: {r['sheet']})\n"
+                        else:
+                            ref_ctx = "MODULE_KITUKR: No matching year/family in Module_KitUKR. Use Google Search for official WHO/MSF/Red Cross catalogue data.\n"
+
+                        # Build year-filtered Master Dictionary RAG context
                         kb_ctx = ""
                         if not df_kb.empty:
-                            same_code_rows = df_kb[df_kb["Code"].astype(str).str.strip() == working_code] if working_code else pd.DataFrame()
                             kb_lines = []
-                            if not same_code_rows.empty:
+                            if working_code:
+                                same_code_rows = df_kb[df_kb["Code"].astype(str).str.strip() == working_code]
                                 for _, kr in same_code_rows.head(2).iterrows():
+                                    k_out = norm_cell(kr[outsource_col])
+                                    k_yrs = extract_years(k_out)
+                                    if out_years and k_yrs and not (out_years & k_yrs):
+                                        continue
                                     kb_lines.append(
-                                        f"- Outsource: '{norm_cell(kr['outsource naming'])}' -> Std: '{norm_cell(kr['Standard naming'])}', "
+                                        f"- Outsource: '{k_out}' -> Std: '{clean_standard_naming(kr['Standard naming'])}', "
                                         f"Subcat: '{norm_cell(kr['Subcategory (i/a)'])}', Cold chain: '{norm_cell(kr['Cold chain'])}', Code: '{norm_cell(kr['Code'])}'"
                                     )
                             words = set(re.findall(r"\b[a-zA-Z0-9]{4,}\b", outsource.lower()))
-                            kb_series = df_kb["outsource naming"].dropna().astype(str)
+                            kb_series = df_kb[outsource_col].dropna().astype(str)
                             if words:
                                 m_kb = kb_series.str.lower().apply(lambda x: any(w in x for w in words))
                                 subset = kb_series[m_kb].tolist()
                             else:
                                 subset = kb_series.tolist()
+                            if out_years:
+                                subset = [s for s in subset if not (extract_years(s) and not (out_years & extract_years(s)))]
                             close_kb = difflib.get_close_matches(outsource, subset, n=3, cutoff=0.35)
                             for cm in close_kb:
-                                mr = df_kb[df_kb["outsource naming"].astype(str) == cm].iloc[0]
+                                mr = df_kb[df_kb[outsource_col].astype(str) == cm].iloc[0]
                                 line = (
-                                    f"- Outsource: '{cm}' -> Std: '{norm_cell(mr['Standard naming'])}', "
+                                    f"- Outsource: '{cm}' -> Std: '{clean_standard_naming(mr['Standard naming'])}', "
                                     f"Subcat: '{norm_cell(mr['Subcategory (i/a)'])}', Cold chain: '{norm_cell(mr['Cold chain'])}', Code: '{norm_cell(mr['Code'])}'"
                                 )
                                 if line not in kb_lines:
                                     kb_lines.append(line)
                             if kb_lines:
-                                kb_ctx = "VERIFIED MASTER DICTIONARY CONTEXT:\n" + "\n".join(kb_lines[:4]) + "\n"
+                                kb_ctx = "VERIFIED SAME-YEAR MASTER DICTIONARY CONTEXT:\n" + "\n".join(kb_lines[:4]) + "\n"
 
                         cold_chain_instruction = (
-                            'Current Cold chain is missing or "Not found". Determine the correct storage condition ONLY if confirmed by WHO/MSF/Red Cross kit specifications or kit module type: '
-                            '"2° to 8°C" (cold chain / vaccines / insulin / muscle relaxants), '
-                            '"Ambient" (pharmaceutical/medicines modules without cold chain), '
-                            '"General Cargo" (equipment, instruments, renewables, logistics, syringes-only, PPE). '
+                            'Current Cold chain is missing or "Not found". Determine the correct storage condition: '
+                            '"2° to 8°C" (cold chain / vaccines / insulin without syringes / tetanus IG / muscle relaxants), '
+                            '"Ambient" (ALL medicines/drugs/PEP/oral/injectable/malaria/mental health/controlled modules without cold chain — NEVER "General Cargo" for medicines!), '
+                            '"General Cargo" (equipment, instruments, renewables, logistics, syringes-only, documents, PPE). '
                             'If genuinely unverifiable, return "Not found".'
                             if cc_needs_fill
                             else f'Current Cold chain is ALREADY verified as "{curr_cc}". Return "{curr_cc}" unchanged.'
+                        )
+
+                        code_lock_rule = (
+                            f'- Code is LOCKED from Module_KitUKR as "{matched_ref["code"]}". Return "{matched_ref["code"]}" unchanged.'
+                            if matched_ref
+                            else (
+                                f'- Current Code is "{working_code}". If empty or clearly wrong, USE GOOGLE SEARCH to verify the exact official WHO / MSF UniCat / ICRC / IFRC code for THIS EXACT VERSION/YEAR. '
+                                f'NEVER copy a code from a different year (e.g. do NOT put an IEHK 2017 code on IEHK 2021). NEVER invent a code; if unverified, return "{working_code}".'
+                            )
                         )
 
                         prompt = f"""
@@ -705,23 +913,23 @@ Standardize the following item from Category "Kits":
 
 STRICT RULES:
 1. Standard naming:
-   - NEVER upgrade an older kit version/year to a newer year (e.g. TESK 2017 MUST remain TESK 2017, NOT TESK 2022/2024; IEHK 2017 MUST remain IEHK 2017).
-   - If the kit belongs to the exact same version in Module_KitUKR (TESK 2019/2024, IEHK 2024, NCDK 2022, PED-SAM 2020, MAJOR TRAUMA 2021, CTTK 2021, Measles 2021), use the EXACT English Standard naming from Module_KitUKR.
-   - If it is an older or external kit (IEHK 2017/2018/2021, TESK 2017/2022, NCDK 2016, AWD/Cholera, MSF, ICRC/IFRC Red Cross, UNFPA, etc.), use Google Search (if enabled) to find its official catalogue naming from WHO, MSF UniCat, Red Cross, or relevant agency. Fix obvious typos (e.g. "IEHK 1017" -> "IEHK 2017").
-   - If partial/modified (contains "without", "w/o", "only", "extended shelf-life", "+ Basket", etc.), start with the official standardized kit/module name and keep the exact exclusion/addition note at the end cleanly.
+   - NEVER upgrade or downgrade a kit year (e.g. TESK 2017 MUST remain TESK 2017; IEHK 2021 MUST remain IEHK 2021).
+   - If LOCKED MODULE_KITUKR REFERENCE is provided above and is_partial=False, return the exact Locked Base Standard naming unchanged.
+   - If is_partial=True, start with the official standardized kit/module name and keep the exact exclusion/addition note cleanly at the end (fix typos like "wihout" -> "without", "blsiters" -> "blisters").
+   - For older/external kits not in Module_KitUKR, USE GOOGLE SEARCH (if enabled) to verify official WHO / MSF UniCat / Red Cross naming. Fix obvious typos (e.g. "IEHK 1017" -> "IEHK 2017").
+   - Formatting: single spaces only (NO double spaces, NO underscores between words like RENEWABLE_SUPPLIES).
 2. Code:
-   - Use exact WHO/MSF/Red Cross catalogue code if verified from Module_KitUKR, verified context, or official search result.
-   - NEVER invent or guess a code, and NEVER replace a valid older kit's code (e.g. TESK 2017 code) with a newer version's code. If no official code is verified, keep "{working_code}" (or "" if empty).
+   {code_lock_rule}
 3. Cold chain:
    - {cold_chain_instruction}
    - Allowed values ONLY: ["2° to 8°C", "Ambient", "General Cargo", "Freezer", "-20°C", "Not found"].
 4. Subcategory (i/a):
-   - Select EXACTLY ONE value from this approved Subcat list (fix wrong TESK year/module or non-standard labels like "kit: hospital"):
+   - Select EXACTLY ONE value from this approved Subcat list (match exact spelling/case; fix wrong TESK year/module like TESK 2017 2C -> "Kit: tesk 2017 2C"):
    {valid_subcats}
 5. change_reason:
-   - Write a concise explanation in Ukrainian (1-2 short sentences, max 180 chars) explaining WHY each field was changed (or why kept unchanged), referencing the exact catalogue/logic.
+   - Write a concise explanation in Ukrainian (1-2 short sentences, max 180 chars) explaining WHY each field was changed, referencing the exact catalogue/logic.
 
-Return ONLY a valid JSON object (no extra commentary outside JSON) with these exact keys:
+Return ONLY a valid JSON object (no commentary outside JSON) with these exact keys:
 {{
   "analysis": "Brief step-by-step verification",
   "standard_naming": "Standardized English kit name",
@@ -755,24 +963,39 @@ Return ONLY a valid JSON object (no extra commentary outside JSON) with these ex
                                 )
                                 if response and response.text:
                                     res = extract_json_object(response.text)
-                                    ai_std = norm_cell(res.get("standard_naming"))
-                                    ai_sub = norm_cell(res.get("subcategory"))
-                                    ai_cc = norm_cell(res.get("cold_chain"))
+                                    ai_std = clean_standard_naming(res.get("standard_naming"))
+                                    ai_sub_raw = norm_cell(res.get("subcategory"))
+                                    ai_sub = resolve_valid_subcat(ai_sub_raw, subcat_lookup)
+                                    ai_cc_raw = norm_cell(res.get("cold_chain"))
                                     ai_code = norm_cell(res.get("code"))
                                     ai_src = norm_cell(res.get("source")) or selected_model
                                     ai_reason = norm_cell(res.get("change_reason")) or norm_cell(res.get("analysis"))[:180]
                                     grounding_urls = extract_grounding_sources(response)
 
-                                    if ai_std:
-                                        df_md.at[idx, "Standard naming"] = ai_std
-                                    if ai_sub and (not valid_subcats or ai_sub in valid_subcats):
+                                    # 1. Apply Standard naming & Code with Module_KitUKR Lock
+                                    if matched_ref:
+                                        df_md.at[idx, "Code"] = matched_ref["code"]
+                                        if not is_partial:
+                                            if not meaningful_equal(curr_std, matched_ref["eng"]):
+                                                df_md.at[idx, "Standard naming"] = matched_ref["eng"]
+                                        elif ai_std and not meaningful_equal(curr_std, ai_std):
+                                            df_md.at[idx, "Standard naming"] = ai_std
+                                    else:
+                                        if ai_std and not meaningful_equal(curr_std, ai_std):
+                                            df_md.at[idx, "Standard naming"] = ai_std
+                                        if ai_code:
+                                            df_md.at[idx, "Code"] = ai_code
+
+                                    # 2. Apply case-insensitive resolved Subcategory
+                                    if ai_sub:
                                         df_md.at[idx, "Subcategory (i/a)"] = ai_sub
-                                    if cc_needs_fill and ai_cc in VALID_COLD_CHAIN:
-                                        df_md.at[idx, "Cold chain"] = ai_cc
-                                    if ai_code:
-                                        df_md.at[idx, "Code"] = ai_code
-                                    elif matched_ref and working_code:
-                                        df_md.at[idx, "Code"] = working_code
+
+                                    # 3. Apply sanitized Cold chain (only if missing/Not found)
+                                    if cc_needs_fill:
+                                        ctx_for_cc = f"{outsource} {norm_cell(df_md.at[idx, 'Standard naming'])}"
+                                        sanitized_cc = sanitize_cold_chain(ai_cc_raw, ctx_for_cc)
+                                        if sanitized_cc in VALID_COLD_CHAIN:
+                                            df_md.at[idx, "Cold chain"] = sanitized_cc
 
                                     diff_txt = build_diff_summary(orig_df.loc[idx], df_md.loc[idx])
                                     src_full = f"{ai_src} | {grounding_urls}" if grounding_urls else ai_src
@@ -841,15 +1064,15 @@ Return ONLY a valid JSON object (no extra commentary outside JSON) with these ex
                         st.session_state.kits_last_run_msg = (
                             "warning",
                             f"🛡️ Досягнуто ліміт API-запитів ({int(max_api_calls)}). "
-                            f"Локально закрито: {local_resolved_now}, кеш дублікатів: {cache_hits_now}, API: {api_calls_made}. "
+                            f"Локально: {local_resolved_now}, пропущено чистих: {skipped_clean_now}, кеш: {cache_hits_now}, API: {api_calls_made}. "
                             "Перевірте результати в таблиці та запустіть повторно для наступної порції."
                         )
                         st.rerun()
                     else:
                         st.session_state.kits_last_run_msg = (
                             "success",
-                            f"✅ Етап завершено! Локально закрито: {local_resolved_now}, частково оновлено: {local_partial_now}, "
-                            f"кеш дублікатів: {cache_hits_now}, API-запитів: {api_calls_made}."
+                            f"✅ Етап завершено! Локально закрито: {local_resolved_now}, частково: {local_partial_now}, "
+                            f"пропущено чистих: {skipped_clean_now}, кеш: {cache_hits_now}, API: {api_calls_made}."
                         )
                         st.rerun()
             else:
@@ -885,7 +1108,7 @@ Return ONLY a valid JSON object (no extra commentary outside JSON) with these ex
                 q_low = search_q.strip().lower()
                 view_indices = [
                     i for i in view_indices
-                    if q_low in norm_cell(df_md.at[i, "outsource naming"]).lower()
+                    if q_low in norm_cell(df_md.at[i, outsource_col]).lower()
                     or q_low in norm_cell(df_md.at[i, "Standard naming"]).lower()
                     or q_low in norm_cell(df_md.at[i, "Code"]).lower()
                 ]
@@ -894,7 +1117,7 @@ Return ONLY a valid JSON object (no extra commentary outside JSON) with these ex
 
             editor_df = pd.DataFrame({
                 "🔄 Оброблено": [st.session_state.kits_processed.get(i, False) for i in view_indices],
-                "outsource naming": [df_md.at[i, "outsource naming"] for i in view_indices],
+                "outsource naming": [df_md.at[i, outsource_col] for i in view_indices],
                 "Standard naming": [df_md.at[i, "Standard naming"] for i in view_indices],
                 "Subcategory (i/a)": [df_md.at[i, "Subcategory (i/a)"] for i in view_indices],
                 "Cold chain": [df_md.at[i, "Cold chain"] for i in view_indices],
